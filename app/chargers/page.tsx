@@ -6,20 +6,27 @@
 
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import useSWR from "swr";
 import { QRCodeSVG } from "qrcode.react";
+import {
+  LineChart, Line, BarChart, Bar, PieChart, Pie, Cell,
+  XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer
+} from "recharts";
 
 type Charger = {
   id: string;
   status: string;
   last_seen: string;
+  vendor?: string;
+  model?: string;
+  address?: string;
   location?: {
     latitude: number | null;
     longitude: number | null;
     address: string;
   };
-  session: {
+  session?: {
     authorized: boolean;
     transaction_id: number | null;
     meter: number;
@@ -27,6 +34,63 @@ type Charger = {
   connector_type?: string;  // 充电头类型: GBT, Type1, Type2, CCS1, CCS2
   charging_rate?: number;  // 充电速率 (kW)
   price_per_kwh?: number;  // 每度电价格 (COP/kWh)
+  is_configured?: boolean;  // 是否已配置
+  has_location?: boolean;   // 是否有位置
+  has_pricing?: boolean;    // 是否有价格
+};
+
+type HeartbeatData = {
+  charger_id: string;
+  period: {
+    start: string;
+    end: string;
+    hours: number;
+  };
+  heartbeats: Array<{
+    timestamp: string;
+    health_status: string;
+    interval_seconds: number | null;
+  }>;
+  health_stats: {
+    normal: number;
+    warning: number;
+    abnormal: number;
+  };
+  avg_interval_seconds: number | null;
+  total_heartbeats: number;
+};
+
+type StatusData = {
+  charger_id: string;
+  period: {
+    start: string;
+    end: string;
+    hours: number;
+  };
+  timeline: Array<{
+    timestamp: string;
+    status: string;
+    previous_status: string | null;
+    duration_seconds: number | null;
+  }>;
+  hourly_status: Array<{
+    hour: string;
+    status_distribution: {
+      Offline: number;
+      Available: number;
+      Charging: number;
+      Faulted: number;
+      Unavailable: number;
+    };
+  }>;
+  total_status_distribution: {
+    Offline: number;
+    Available: number;
+    Charging: number;
+    Faulted: number;
+    Unavailable: number;
+  };
+  current_status: string;
 };
 
 const fetcher = async (url: string): Promise<Charger[]> => {
@@ -37,10 +101,47 @@ const fetcher = async (url: string): Promise<Charger[]> => {
 
 export default function ChargersPage() {
   const apiBase = process.env.NEXT_PUBLIC_API || process.env.NEXT_PUBLIC_CSMS_HTTP || "http://localhost:9000";
+  const [filterType, setFilterType] = useState<"all" | "configured" | "unconfigured">("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedChargerForCharts, setSelectedChargerForCharts] = useState<string | null>(null);
+  
+  // 构建API URL，根据筛选类型添加参数
+  const apiUrl = filterType === "all" 
+    ? `${apiBase}/api/v1/chargers`
+    : `${apiBase}/api/v1/chargers?filter_type=${filterType}`;
+  
   const { data: chargers = [], error, isLoading, mutate } = useSWR<Charger[]>(
-    `${apiBase}/chargers`,
+    apiUrl,
     fetcher,
     { refreshInterval: 3000 }
+  );
+  
+  // 搜索过滤
+  const filteredChargers = useMemo(() => {
+    if (!searchQuery.trim()) {
+      return chargers;
+    }
+    const query = searchQuery.toLowerCase();
+    return chargers.filter((c) => 
+      c.id.toLowerCase().includes(query) ||
+      (c.vendor && c.vendor.toLowerCase().includes(query)) ||
+      (c.model && c.model.toLowerCase().includes(query)) ||
+      (c.address && c.address.toLowerCase().includes(query)) ||
+      (c.location?.address && c.location.address.toLowerCase().includes(query))
+    );
+  }, [chargers, searchQuery]);
+  
+  // 获取选中充电桩的心跳和状态数据
+  const { data: heartbeatData } = useSWR<HeartbeatData>(
+    selectedChargerForCharts ? `${apiBase}/api/v1/statistics/charger/${selectedChargerForCharts}/heartbeat-history?hours=24` : null,
+    fetcher,
+    { refreshInterval: 10000 }
+  );
+  
+  const { data: statusData } = useSWR<StatusData>(
+    selectedChargerForCharts ? `${apiBase}/api/v1/statistics/charger/${selectedChargerForCharts}/status-timeline?hours=24` : null,
+    fetcher,
+    { refreshInterval: 10000 }
   );
 
   const isOffline = (lastSeen: string) => {
@@ -50,11 +151,13 @@ export default function ChargersPage() {
   };
 
   const stats = {
-    total: chargers.length,
-    online: chargers.filter((c) => !isOffline(c.last_seen)).length,
-    available: chargers.filter((c) => !isOffline(c.last_seen) && c.status === "Available").length,
-    charging: chargers.filter((c) => !isOffline(c.last_seen) && c.status === "Charging").length,
-    offline: chargers.filter((c) => isOffline(c.last_seen)).length,
+    total: filteredChargers.length,
+    configured: filteredChargers.filter((c) => c.is_configured).length,
+    unconfigured: filteredChargers.filter((c) => !c.is_configured).length,
+    online: filteredChargers.filter((c) => !isOffline(c.last_seen)).length,
+    available: filteredChargers.filter((c) => !isOffline(c.last_seen) && c.status === "Available").length,
+    charging: filteredChargers.filter((c) => !isOffline(c.last_seen) && c.status === "Charging").length,
+    offline: filteredChargers.filter((c) => isOffline(c.last_seen)).length,
   };
 
   return (
@@ -70,10 +173,57 @@ export default function ChargersPage() {
         <h1 style={{ fontSize: 28, fontWeight: "700", marginBottom: 8, color: "#fff" }}>
           充电桩监测中心
         </h1>
-        <div style={{ display: "flex", gap: 16, fontSize: 14, color: "#aaa" }}>
+        <div style={{ display: "flex", gap: 16, fontSize: 14, color: "#aaa", marginBottom: 16 }}>
           <span>OCPP 1.6J Test Platform</span>
           <span>•</span>
           <span>实时刷新: 3秒</span>
+        </div>
+        
+        {/* 搜索框和筛选标签 */}
+        <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", marginBottom: 16 }}>
+          {/* 搜索框 */}
+          <div style={{ flex: 1, minWidth: 300, maxWidth: 500 }}>
+            <input
+              type="text"
+              placeholder="搜索充电桩 (ID、厂商、型号、地址)..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              style={{
+                width: "100%",
+                padding: "10px 16px",
+                background: "rgba(255,255,255,0.1)",
+                border: "1px solid rgba(255,255,255,0.2)",
+                borderRadius: 8,
+                color: "#fff",
+                fontSize: 14,
+                outline: "none",
+              }}
+            />
+          </div>
+          
+          {/* 筛选标签 */}
+          <div style={{ display: "flex", gap: 12 }}>
+            <FilterTab
+              label="全部"
+              count={chargers.length}
+              active={filterType === "all"}
+              onClick={() => setFilterType("all")}
+            />
+            <FilterTab
+              label="已配置"
+              count={chargers.filter((c) => c.is_configured).length}
+              active={filterType === "configured"}
+              onClick={() => setFilterType("configured")}
+              color="#34c759"
+            />
+            <FilterTab
+              label="未配置"
+              count={chargers.filter((c) => !c.is_configured).length}
+              active={filterType === "unconfigured"}
+              onClick={() => setFilterType("unconfigured")}
+              color="#ff9500"
+            />
+          </div>
         </div>
       </div>
 
@@ -85,11 +235,142 @@ export default function ChargersPage() {
         marginBottom: 32,
       }}>
         <StatCard label="总计" value={stats.total} color="#8b5cf6" />
-        <StatCard label="在线" value={stats.online} color="#34c759" />
+        <StatCard label="已配置" value={stats.configured} color="#34c759" />
+        <StatCard label="未配置" value={stats.unconfigured} color="#ff9500" />
+        <StatCard label="在线" value={stats.online} color="#5ac8fa" />
         <StatCard label="可用" value={stats.available} color="#5ac8fa" />
         <StatCard label="充电中" value={stats.charging} color="#ff9500" />
         <StatCard label="离线" value={stats.offline} color="#ff3b30" />
       </div>
+      
+      {/* 图表区域 */}
+      {selectedChargerForCharts && (
+        <div style={{
+          background: "rgba(255,255,255,0.05)",
+          borderRadius: 12,
+          padding: 24,
+          marginBottom: 32,
+          border: "1px solid rgba(255,255,255,0.1)",
+        }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
+            <h2 style={{ fontSize: 20, fontWeight: "600", color: "#fff" }}>
+              监控图表: {selectedChargerForCharts}
+            </h2>
+            <button
+              onClick={() => setSelectedChargerForCharts(null)}
+              style={{
+                padding: "8px 16px",
+                background: "rgba(255,255,255,0.1)",
+                border: "1px solid rgba(255,255,255,0.2)",
+                borderRadius: 6,
+                color: "#fff",
+                fontSize: 14,
+                cursor: "pointer",
+              }}
+            >
+              关闭图表
+            </button>
+          </div>
+          
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(500px, 1fr))", gap: 24 }}>
+            {/* 心跳折线图 */}
+            {heartbeatData && (
+              <ChartCard title="心跳健康状态 (过去24小时)">
+                <ResponsiveContainer width="100%" height={300}>
+                  <LineChart data={heartbeatData.heartbeats?.slice(-50) || []}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.1)" />
+                    <XAxis 
+                      dataKey="timestamp" 
+                      stroke="#aaa"
+                      tickFormatter={(value) => {
+                        const date = new Date(value);
+                        return `${date.getHours()}:${String(date.getMinutes()).padStart(2, '0')}`;
+                      }}
+                    />
+                    <YAxis stroke="#aaa" />
+                    <Tooltip 
+                      contentStyle={{
+                        background: "#333",
+                        border: "1px solid #555",
+                        borderRadius: 5,
+                        color: "#fff",
+                      }}
+                      labelFormatter={(value) => {
+                        const date = new Date(value);
+                        return date.toLocaleString();
+                      }}
+                    />
+                    <Legend wrapperStyle={{ color: "#aaa" }} />
+                    <Line 
+                      type="monotone" 
+                      dataKey="interval_seconds" 
+                      name="心跳间隔(秒)" 
+                      stroke="#5ac8fa" 
+                      strokeWidth={2}
+                      dot={{ r: 3 }}
+                    />
+                  </LineChart>
+                </ResponsiveContainer>
+                <div style={{ marginTop: 16, display: "flex", gap: 16, fontSize: 12, color: "#aaa" }}>
+                  <div>
+                    <span style={{ color: "#34c759" }}>●</span> 正常: {heartbeatData.health_stats?.normal || 0}
+                  </div>
+                  <div>
+                    <span style={{ color: "#ff9500" }}>●</span> 警告: {heartbeatData.health_stats?.warning || 0}
+                  </div>
+                  <div>
+                    <span style={{ color: "#ff3b30" }}>●</span> 异常: {heartbeatData.health_stats?.abnormal || 0}
+                  </div>
+                </div>
+              </ChartCard>
+            )}
+            
+            {/* 状态分布图表 */}
+            {statusData && (
+              <ChartCard title="充电状态分布 (过去24小时)">
+                <ResponsiveContainer width="100%" height={300}>
+                  <PieChart>
+                    <Pie
+                      data={[
+                        { name: "离线", value: statusData.total_status_distribution?.Offline || 0 },
+                        { name: "空闲", value: statusData.total_status_distribution?.Available || 0 },
+                        { name: "充电中", value: statusData.total_status_distribution?.Charging || 0 },
+                      ]}
+                      cx="50%"
+                      cy="50%"
+                      labelLine={false}
+                      label={({ name, percent }) => `${name} ${(percent * 100).toFixed(0)}%`}
+                      outerRadius={80}
+                      fill="#8884d8"
+                      dataKey="value"
+                    >
+                      {[
+                        { name: "离线", color: "#ff3b30" },
+                        { name: "空闲", color: "#34c759" },
+                        { name: "充电中", color: "#ff9500" },
+                      ].map((entry, index) => (
+                        <Cell key={`cell-${index}`} fill={entry.color} />
+                      ))}
+                    </Pie>
+                    <Tooltip 
+                      contentStyle={{
+                        background: "#333",
+                        border: "1px solid #555",
+                        borderRadius: 5,
+                        color: "#fff",
+                      }}
+                    />
+                    <Legend wrapperStyle={{ color: "#aaa" }} />
+                  </PieChart>
+                </ResponsiveContainer>
+                <div style={{ marginTop: 16, fontSize: 12, color: "#aaa" }}>
+                  当前状态: <span style={{ color: "#fff", fontWeight: "600" }}>{statusData.current_status}</span>
+                </div>
+              </ChartCard>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Error/Loading */}
       {error && (
@@ -105,7 +386,7 @@ export default function ChargersPage() {
       )}
 
       {/* Chargers Grid */}
-      {chargers.length === 0 ? (
+      {filteredChargers.length === 0 ? (
         <div style={{
           background: "rgba(255,255,255,0.05)",
           borderRadius: 12,
@@ -124,10 +405,20 @@ export default function ChargersPage() {
           gridTemplateColumns: "repeat(auto-fit, minmax(400px, 1fr))",
           gap: 24,
         }}>
-          {chargers.map((c) => {
+          {filteredChargers.map((c) => {
             const offline = isOffline(c.last_seen);
             const timeAgo = Math.floor((Date.now() - new Date(c.last_seen).getTime()) / 1000);
-            return <ChargerCard key={c.id} charger={c} offline={offline} timeAgo={timeAgo} onUpdate={mutate} />;
+            return (
+              <ChargerCard 
+                key={c.id} 
+                charger={c} 
+                offline={offline} 
+                timeAgo={timeAgo} 
+                onUpdate={mutate} 
+                apiBase={apiBase}
+                onShowCharts={() => setSelectedChargerForCharts(c.id)}
+              />
+            );
           })}
         </div>
       )}
@@ -151,10 +442,53 @@ function StatCard({ label, value, color }: { label: string; value: number; color
   );
 }
 
-function ChargerCard({ charger, offline, timeAgo, onUpdate }: { charger: Charger; offline: boolean; timeAgo: number; onUpdate?: () => void }) {
+function FilterTab({ label, count, active, onClick, color }: { label: string; count: number; active: boolean; onClick: () => void; color?: string }) {
+  return (
+    <button
+      onClick={onClick}
+      style={{
+        padding: "8px 16px",
+        background: active ? (color || "#007AFF") : "rgba(255,255,255,0.05)",
+        border: `1px solid ${active ? (color || "#007AFF") : "rgba(255,255,255,0.2)"}`,
+        borderRadius: 8,
+        color: active ? "#fff" : "#aaa",
+        fontSize: 14,
+        fontWeight: active ? "600" : "400",
+        cursor: "pointer",
+        display: "flex",
+        gap: 8,
+        alignItems: "center",
+      }}
+    >
+      <span>{label}</span>
+      <span style={{
+        background: active ? "rgba(255,255,255,0.2)" : "rgba(255,255,255,0.1)",
+        padding: "2px 8px",
+        borderRadius: 12,
+        fontSize: 12,
+      }}>
+        {count}
+      </span>
+    </button>
+  );
+}
+
+function ChartCard({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div style={{
+      background: "rgba(0,0,0,0.2)",
+      borderRadius: 8,
+      padding: 16,
+    }}>
+      <h3 style={{ fontSize: 16, fontWeight: "600", marginBottom: 16, color: "#fff" }}>{title}</h3>
+      {children}
+    </div>
+  );
+}
+
+function ChargerCard({ charger, offline, timeAgo, onUpdate, apiBase, onShowCharts }: { charger: Charger; offline: boolean; timeAgo: number; onUpdate?: () => void; apiBase: string; onShowCharts?: () => void }) {
   const statusColor = offline ? "#ff3b30" : charger.status === "Charging" ? "#ff9500" : "#34c759";
   const statusText = offline ? "离线" : charger.status;
-  const apiBase = process.env.NEXT_PUBLIC_API || process.env.NEXT_PUBLIC_CSMS_HTTP || "http://localhost:9000";
   const [isEditingPrice, setIsEditingPrice] = useState(false);
   const [priceValue, setPriceValue] = useState<string>(String(charger.price_per_kwh || 2700));
   const [isUpdating, setIsUpdating] = useState(false);
@@ -213,7 +547,22 @@ function ChargerCard({ charger, offline, timeAgo, onUpdate }: { charger: Charger
       {/* Header */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
         <div>
-          <h3 style={{ fontSize: 24, fontWeight: "700", marginBottom: 4 }}>{charger.id}</h3>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 4 }}>
+            <h3 style={{ fontSize: 24, fontWeight: "700" }}>{charger.id}</h3>
+            {charger.is_configured !== undefined && (
+              <div style={{
+                background: charger.is_configured ? "rgba(52,199,89,0.2)" : "rgba(255,149,0,0.2)",
+                border: `1px solid ${charger.is_configured ? "#34c759" : "#ff9500"}`,
+                borderRadius: 4,
+                padding: "2px 8px",
+                fontSize: 11,
+                fontWeight: "600",
+                color: charger.is_configured ? "#34c759" : "#ff9500",
+              }}>
+                {charger.is_configured ? "已配置" : "未配置"}
+              </div>
+            )}
+          </div>
           <div style={{ fontSize: 14, color: "#aaa" }}>
             {new Date(charger.last_seen).toLocaleString()} • {timeAgo}s ago
           </div>
@@ -230,6 +579,34 @@ function ChargerCard({ charger, offline, timeAgo, onUpdate }: { charger: Charger
           {statusText}
         </div>
       </div>
+      
+      {/* 配置状态提示 */}
+      {charger.is_configured === false && (
+        <div style={{
+          background: "rgba(255,149,0,0.1)",
+          border: "1px solid rgba(255,149,0,0.3)",
+          borderRadius: 8,
+          padding: 12,
+          marginBottom: 16,
+          fontSize: 13,
+          color: "#ff9500",
+        }}>
+          ⚠️ 此充电桩未完整配置，无法面向用户使用
+          {!charger.has_location && <div style={{ marginTop: 4 }}>• 缺少位置信息</div>}
+          {!charger.has_pricing && <div style={{ marginTop: 4 }}>• 缺少价格信息</div>}
+          <a
+            href="/charger-management"
+            style={{
+              display: "inline-block",
+              marginTop: 8,
+              color: "#ff9500",
+              textDecoration: "underline",
+            }}
+          >
+            前往配置 →
+          </a>
+        </div>
+      )}
 
       {/* QR Code & Circular Gauge */}
       <div style={{
@@ -289,27 +666,66 @@ function ChargerCard({ charger, offline, timeAgo, onUpdate }: { charger: Charger
         📱 使用 App 扫码连接此充电桩
       </div>
 
-      {/* Summary */}
-      <div style={{
-        background: "rgba(0,0,0,0.2)",
-        borderRadius: 8,
-        padding: 12,
-      }}>
-        <div style={{ fontSize: 12, color: "#aaa", marginBottom: 8 }}>会话信息</div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 8 }}>
-          <div>
-            <span style={{ color: "#888", fontSize: 12 }}>授权</span>
-            <div style={{ fontSize: 16, fontWeight: "600" }}>
-              {charger.session.authorized ? "✓" : "✗"}
+        {/* Summary */}
+        <div style={{
+          background: "rgba(0,0,0,0.2)",
+          borderRadius: 8,
+          padding: 12,
+        }}>
+          <div style={{ fontSize: 12, color: "#aaa", marginBottom: 8 }}>会话信息</div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 8 }}>
+            <div>
+              <span style={{ color: "#888", fontSize: 12 }}>授权</span>
+              <div style={{ fontSize: 16, fontWeight: "600" }}>
+                {charger.session?.authorized ? "✓" : "✗"}
+              </div>
+            </div>
+            <div>
+              <span style={{ color: "#888", fontSize: 12 }}>事务ID</span>
+              <div style={{ fontSize: 16, fontWeight: "600" }}>
+                {charger.session?.transaction_id ?? "-"}
+              </div>
             </div>
           </div>
-          <div>
-            <span style={{ color: "#888", fontSize: 12 }}>事务ID</span>
-            <div style={{ fontSize: 16, fontWeight: "600" }}>
-              {charger.session.transaction_id ?? "-"}
-            </div>
+          
+          {/* 查看监控数据按钮 */}
+          <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid rgba(255,255,255,0.1)", display: "flex", gap: 8 }}>
+            <a
+              href={`/chargers/${charger.id}`}
+              style={{
+                flex: 1,
+                padding: "8px 12px",
+                background: "rgba(0,122,255,0.2)",
+                border: "1px solid #007AFF",
+                borderRadius: 6,
+                color: "#007AFF",
+                fontSize: 13,
+                fontWeight: "600",
+                textAlign: "center",
+                textDecoration: "none",
+              }}
+            >
+              📊 详细数据
+            </a>
+            {onShowCharts && (
+              <button
+                onClick={onShowCharts}
+                style={{
+                  flex: 1,
+                  padding: "8px 12px",
+                  background: "rgba(139,92,246,0.2)",
+                  border: "1px solid #8b5cf6",
+                  borderRadius: 6,
+                  color: "#8b5cf6",
+                  fontSize: 13,
+                  fontWeight: "600",
+                  cursor: "pointer",
+                }}
+              >
+                📈 实时图表
+              </button>
+            )}
           </div>
-        </div>
         {(charger.connector_type || charger.charging_rate) && (
           <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid rgba(255,255,255,0.1)" }}>
             <div style={{ fontSize: 12, color: "#aaa", marginBottom: 8 }}>充电桩信息</div>
